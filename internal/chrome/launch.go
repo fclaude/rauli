@@ -48,6 +48,18 @@ type Options struct {
 	// DownloadDir is where downloads are saved. Empty means downloads are
 	// refused, which is the safe default: a page can start one without anyone asking.
 	DownloadDir string
+	// Pipe drives the browser over --remote-debugging-pipe, its descriptors
+	// 3 and 4, instead of a DevTools port on loopback, which any program on
+	// the computer can connect to and drive the browser through. A browser
+	// on a pipe has no DebugURL, so the live view cannot attach the
+	// browser's own developer tools to it.
+	Pipe bool
+	// Wrap, if set, is given the command that starts the browser before it
+	// starts, to change how it runs: in a sandbox of the program's, for
+	// one. It may change the command's path and arguments (the browser's
+	// path and arguments then follow the sandbox's own), environment and
+	// directory, but must keep its extra files, which are the pipe's.
+	Wrap func(cmd *exec.Cmd) error
 }
 
 // Request describes a request the browser is about to make.
@@ -159,8 +171,12 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 	}
 
 	w, h := opts.size()
+	debugging := "--remote-debugging-port=0"
+	if opts.Pipe {
+		debugging = "--remote-debugging-pipe"
+	}
 	args := []string{
-		"--remote-debugging-port=0",
+		debugging,
 		"--user-data-dir=" + profile,
 		"--no-first-run",
 		"--no-default-browser-check",
@@ -190,9 +206,45 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 		cleanup(profile, temp)
 		return nil, err
 	}
+	// The pipe: the browser reads commands on its descriptor 3 and writes
+	// replies and events on 4.
+	var toBrowser, fromBrowser, browserIn, browserOut *os.File
+	if opts.Pipe {
+		if browserIn, toBrowser, err = os.Pipe(); err != nil {
+			cleanup(profile, temp)
+			return nil, err
+		}
+		if fromBrowser, browserOut, err = os.Pipe(); err != nil {
+			browserIn.Close()
+			toBrowser.Close()
+			cleanup(profile, temp)
+			return nil, err
+		}
+		cmd.ExtraFiles = []*os.File{browserIn, browserOut}
+	}
+	closePipes := func() {
+		for _, f := range []*os.File{toBrowser, fromBrowser, browserIn, browserOut} {
+			if f != nil {
+				f.Close()
+			}
+		}
+	}
+	if opts.Wrap != nil {
+		if err := opts.Wrap(cmd); err != nil {
+			closePipes()
+			cleanup(profile, temp)
+			return nil, err
+		}
+	}
 	if err := cmd.Start(); err != nil {
+		closePipes()
 		cleanup(profile, temp)
 		return nil, fmt.Errorf("start %s: %w", path, err)
+	}
+	if opts.Pipe {
+		// The browser's ends are its own now.
+		browserIn.Close()
+		browserOut.Close()
 	}
 
 	b := &Browser{cmd: cmd, profile: profile, tempProfile: temp, opts: opts, exited: make(chan struct{}), tabs: map[string]*Page{}}
@@ -204,23 +256,28 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 		close(b.exited)
 	}()
 
-	wsURL, err := readDevToolsURL(ctx, stderr, opts.Stderr, b.exited)
-	if err != nil {
-		b.kill()
-		cleanup(profile, temp)
-		return nil, err
+	if opts.Pipe {
+		go copyOutput(stderr, opts.Stderr)
+		b.conn = cdp.Pipe(fromBrowser, toBrowser)
+	} else {
+		wsURL, err := readDevToolsURL(ctx, stderr, opts.Stderr, b.exited)
+		if err != nil {
+			b.kill()
+			cleanup(profile, temp)
+			return nil, err
+		}
+		conn, err := cdp.Dial(ctx, wsURL)
+		if err != nil {
+			b.kill()
+			cleanup(profile, temp)
+			return nil, err
+		}
+		b.conn = conn
+		if u, err := url.Parse(wsURL); err == nil {
+			b.debugURL = "http://" + u.Host
+		}
 	}
-
-	conn, err := cdp.Dial(ctx, wsURL)
-	if err != nil {
-		b.kill()
-		cleanup(profile, temp)
-		return nil, err
-	}
-	b.conn = conn
-	if u, err := url.Parse(wsURL); err == nil {
-		b.debugURL = "http://" + u.Host
-	}
+	conn := b.conn
 
 	behavior := map[string]any{"behavior": "deny"}
 	if opts.DownloadDir != "" {
@@ -259,6 +316,16 @@ func Launch(ctx context.Context, opts Options) (*Browser, error) {
 		}
 	}()
 	return b, nil
+}
+
+// copyOutput copies what the browser writes to its standard error to tee,
+// if there is one, and otherwise reads it and drops it, so the browser
+// never blocks on a full pipe.
+func copyOutput(r io.Reader, tee io.Writer) {
+	if tee == nil {
+		tee = io.Discard
+	}
+	_, _ = io.Copy(tee, r)
 }
 
 // readDevToolsURL waits for the line Chromium prints once it is listening,
@@ -328,11 +395,15 @@ func (b *Browser) Done() <-chan struct{} { return b.exited }
 func (b *Browser) UserAgent() string { return b.userAgent }
 
 // DebugURL is the HTTP address of the browser's DevTools endpoint, for
-// attaching the browser's own developer tools to it.
+// attaching the browser's own developer tools to it; "" for a browser on a
+// pipe, which has none.
 func (b *Browser) DebugURL() string { return b.debugURL }
 
-// Port is the TCP port of the DevTools endpoint.
+// Port is the TCP port of the DevTools endpoint, 0 for a browser on a pipe.
 func (b *Browser) Port() int {
+	if b.debugURL == "" {
+		return 0
+	}
 	i := strings.LastIndex(b.debugURL, ":")
 	n, _ := strconv.Atoi(b.debugURL[i+1:])
 	return n

@@ -20,13 +20,13 @@ Five more pieces sit beside the stack, and all of them exist. A rules engine imp
 
 ## The DevTools client
 
-`internal/cdp` is a small client for the DevTools Protocol, which is JSON messages over a WebSocket. It knows nothing about pages or the DOM. It sends a command, hands back the reply, and delivers the events the browser sends. One connection serves the whole browser: a command for a tab carries that tab's session id, so a single WebSocket is enough however many tabs are open.
+`internal/cdp` is a small client for the DevTools Protocol, which is JSON messages over a WebSocket, or over the pipe a browser started with `--remote-debugging-pipe` reads and writes. It knows nothing about pages or the DOM. It sends a command, hands back the reply, and delivers the events the browser sends. One connection serves the whole browser: a command for a tab carries that tab's session id, so a single WebSocket is enough however many tabs are open.
 
 A subscriber that stops reading loses its oldest events once 1024 are waiting. Blocking the read loop instead would stall every command on the connection, and a slow log shouldn't be able to do that.
 
 ## The browser
 
-`internal/chrome` starts a Chromium-based browser and finds its DevTools address, which the browser prints on startup. It runs headless unless asked for a window. The profile is a new directory that's deleted at the end, or a directory you name, which keeps cookies and logins from one run to the next. It can use a proxy, save downloads into a directory, and run every request through a filter.
+`internal/chrome` starts a Chromium-based browser and finds its DevTools address, which the browser prints on startup. It runs headless unless asked for a window. The profile is a new directory that's deleted at the end, or a directory you name, which keeps cookies and logins from one run to the next. It can use a proxy, save downloads into a directory, and run every request through a filter. A program that links Raulí can ask for the DevTools pipe instead of a port (`Pipe` in the launch options): a port on loopback is open to every program on the computer, which could drive the browser past the Guard, while the pipe is held by the process that started the browser alone. It can also wrap the command that starts the browser (`Wrap`), to run it in a sandbox of its own.
 
 A `Page` is one tab. The operations on it go through the browser's own input pipeline: a click is a real mouse press and release at the element's position, and typing is real key events or an insert, so a page sees what it would see from a person. `Snapshot` reads the accessibility tree and gives the elements you can act on a short reference. `Screenshot` captures the viewport, the whole page or one element, with or without a window.
 

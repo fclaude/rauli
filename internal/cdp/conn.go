@@ -8,10 +8,13 @@
 package cdp
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,7 +61,7 @@ type subscription struct {
 
 // Conn is one DevTools connection. It is safe for concurrent use.
 type Conn struct {
-	ws     *websocket.Conn
+	t      transport
 	cancel context.CancelFunc
 
 	nextID atomic.Int64
@@ -72,6 +75,16 @@ type Conn struct {
 	done chan struct{}
 }
 
+// transport carries whole protocol messages: a WebSocket, or the pipe a
+// browser started with --remote-debugging-pipe reads and writes.
+type transport interface {
+	read(ctx context.Context) ([]byte, error)
+	write(ctx context.Context, data []byte) error
+	close() error
+	// closed reports whether err is the transport's ordinary end.
+	closed(err error) bool
+}
+
 // Dial connects to a DevTools WebSocket URL and starts reading from it.
 func Dial(ctx context.Context, url string) (*Conn, error) {
 	ws, _, err := websocket.Dial(ctx, url, nil)
@@ -79,17 +92,89 @@ func Dial(ctx context.Context, url string) (*Conn, error) {
 		return nil, fmt.Errorf("dial %s: %w", url, err)
 	}
 	ws.SetReadLimit(maxMessage)
+	return start(wsTransport{ws}), nil
+}
+
+// Pipe speaks the protocol over a browser's DevTools pipe: r is what the
+// browser writes on its descriptor 4, w what it reads on its descriptor 3.
+// Each message is JSON ended by a NUL byte. Nothing but the process that
+// started the browser holds the pipe, so no other program on the computer
+// can drive the browser, as any could through a DevTools port.
+func Pipe(r io.ReadCloser, w io.WriteCloser) *Conn {
+	return start(&pipeTransport{r: bufio.NewReaderSize(r, 64<<10), rc: r, w: w})
+}
+
+func start(t transport) *Conn {
 	// The read loop outlives the context that dialled, so it gets its own.
 	loopCtx, cancel := context.WithCancel(context.Background())
 	c := &Conn{
-		ws:      ws,
+		t:       t,
 		cancel:  cancel,
 		pending: map[int64]chan reply{},
 		subs:    map[subKey][]subscription{},
 		done:    make(chan struct{}),
 	}
 	go c.readLoop(loopCtx)
-	return c, nil
+	return c
+}
+
+type wsTransport struct{ ws *websocket.Conn }
+
+func (w wsTransport) read(ctx context.Context) ([]byte, error) {
+	_, data, err := w.ws.Read(ctx)
+	return data, err
+}
+
+func (w wsTransport) write(ctx context.Context, data []byte) error {
+	return w.ws.Write(ctx, websocket.MessageText, data)
+}
+
+func (w wsTransport) close() error { return w.ws.Close(websocket.StatusNormalClosure, "") }
+
+func (w wsTransport) closed(err error) bool {
+	return websocket.CloseStatus(err) == websocket.StatusNormalClosure
+}
+
+type pipeTransport struct {
+	r  *bufio.Reader
+	rc io.Closer
+	mu sync.Mutex // one message at a time
+	w  io.WriteCloser
+}
+
+func (p *pipeTransport) read(context.Context) ([]byte, error) {
+	var msg []byte
+	for {
+		chunk, err := p.r.ReadSlice(0)
+		msg = append(msg, chunk...)
+		if err == bufio.ErrBufferFull {
+			if len(msg) > maxMessage {
+				return nil, errors.New("devtools: a message over the size limit")
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return msg[:len(msg)-1], nil
+	}
+}
+
+func (p *pipeTransport) write(_ context.Context, data []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, err := p.w.Write(append(data, 0))
+	return err
+}
+
+func (p *pipeTransport) close() error {
+	err := p.w.Close()
+	_ = p.rc.Close()
+	return err
+}
+
+func (p *pipeTransport) closed(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed)
 }
 
 // Done is closed when the connection has ended, because the browser exited or
@@ -106,7 +191,7 @@ func (c *Conn) Err() error {
 // Close ends the connection and fails every call still waiting.
 func (c *Conn) Close() error {
 	c.cancel()
-	err := c.ws.Close(websocket.StatusNormalClosure, "")
+	err := c.t.close()
 	<-c.done
 	return err
 }
@@ -158,7 +243,7 @@ func (c *Conn) Call(ctx context.Context, session, method string, params, out any
 	// other caller's connection down with it. The caller still stops waiting
 	// at once, in the select below.
 	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
-	err = c.ws.Write(wctx, websocket.MessageText, data)
+	err = c.t.write(wctx, data)
 	wcancel()
 	if err != nil {
 		c.forget(id)
@@ -224,7 +309,7 @@ func (c *Conn) Subscribe(session, method string) (<-chan json.RawMessage, func()
 func (c *Conn) readLoop(ctx context.Context) {
 	defer close(c.done)
 	for {
-		_, data, err := c.ws.Read(ctx)
+		data, err := c.t.read(ctx)
 		if err != nil {
 			c.fail(err)
 			return
@@ -271,7 +356,7 @@ func (c *Conn) readLoop(ctx context.Context) {
 func (c *Conn) fail(err error) {
 	c.mu.Lock()
 	if c.err == nil {
-		if errors.Is(err, context.Canceled) || websocket.CloseStatus(err) == websocket.StatusNormalClosure {
+		if errors.Is(err, context.Canceled) || c.t.closed(err) {
 			err = ErrClosed
 		}
 		c.err = err

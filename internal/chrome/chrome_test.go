@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -676,5 +678,45 @@ func TestClickingADownloadLinkReturnsAndLeavesTheTabAlone(t *testing.T) {
 	}
 	if info, _ := p.Info(ctx); info.Title != "Fixture home" {
 		t.Fatalf("a download replaced the page: %+v", info)
+	}
+}
+
+// A browser on the DevTools pipe opens no port that another program could
+// drive it through, and a program that starts it may wrap the command that
+// does (nodwyn runs it in a sandbox).
+func TestABrowserOnAPipeHasNoPort(t *testing.T) {
+	if _, err := Find(); err != nil {
+		t.Skip(err)
+	}
+	srv := fixture(t)
+	wrapped := false
+	b, err := Launch(context.Background(), Options{Pipe: true, Wrap: func(cmd *exec.Cmd) error {
+		wrapped = len(cmd.ExtraFiles) == 2 && slices.Contains(cmd.Args, "--remote-debugging-pipe")
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if !wrapped {
+		t.Fatal("Wrap was not given the command with the pipe")
+	}
+	if b.DebugURL() != "" || b.Port() != 0 {
+		t.Fatalf("a browser on a pipe has a DevTools address %q", b.DebugURL())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p, err := b.NewPage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Navigate(ctx, srv.URL+"/"); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := p.Info(ctx); info.Title != "Fixture home" {
+		t.Fatalf("the page is %q", info.Title)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
