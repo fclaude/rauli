@@ -9,7 +9,7 @@ require github.com/coder/websocket v1.8.15
 require (
 	github.com/fclaude/brote v0.9.1
 	github.com/pelletier/go-toml/v2 v2.4.3
-	github.com/zalando/go-keyring v0.2.8
+	github.com/zalando/go-keyring v0.2.9
 	golang.org/x/crypto v0.58.0
 	golang.org/x/term v0.47.0
 )
